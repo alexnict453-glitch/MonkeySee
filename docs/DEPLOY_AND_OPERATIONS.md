@@ -4,11 +4,11 @@
 
 | Board | Host / SSH | SoC / OS / Kernel | Locked Clocks (`monkeysee-performance.service`) |
 |---|---|---|---|
-| **Orange Pi 5** (`funkyvision4`) | `10.8.46.204` (`orangepi`) | RK3588S, Ubuntu 22.04.5, `5.10.160-rockchip-rk3588`, `gcc-12` (`12.3.0`) | A55 `1800 MHz`, A76 `2400 MHz`, DMC `2112 MHz`, NPU `1000 MHz` *(pending Phase 12 libs/Python sync)* |
+| **Orange Pi 5** (`funkyvision4`) | `10.8.46.204` (`orangepi`) | RK3588S, Ubuntu 22.04.5, `5.10.160-rockchip-rk3588`, `gcc-12` (`12.3.0`) | A55 `1800 MHz`, A76 `2400 MHz`, DMC `2112 MHz`, NPU `1000 MHz` *(synced with Phase 12 libs + native C pipeline)* |
 | **Orange Pi 5 Plus** (`orangepi5-plus`) | `fe80::c274:2bff:fef0:93e1%22` / dynamic IPv6 discovery via `opi_ssh.py` (`orangepi`) | RK3588, Armbian Bookworm, `6.1.115-vendor-rk35xx`, `gcc` `12.2.0` | A55 `1800 MHz`, A76 `2304/2352 MHz`, DMC `2400 MHz`, NPU `1000 MHz` |
 
 > [!NOTE]
-> **Sync status (`2026-11-26`):** Phase 12 native libraries (`libnapa_v061_a76_neon2_pgo.so`, `libv4l2_mpp.so`, `libnative_vision.so`) and Python native-pipeline updates are verified on **Orange Pi 5 Plus**; **Orange Pi 5** (`10.8.46.204`) has not yet been synced with the Phase 12 libraries or Python changes.
+> **Sync status (`2026-12-01`):** Phase 12 native libraries (`libnapa_v061_a76_neon2_pgo.so`, `libv4l2_mpp.so`, `libnative_vision.so`) and Python native-pipeline updates are built natively and verified on both **Orange Pi 5 Plus** and **Orange Pi 5 (`funkyvision4`, `10.8.46.204`)**.
 
 ## Mandatory Hardware & OS Prerequisites
 

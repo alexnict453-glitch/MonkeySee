@@ -142,6 +142,10 @@ def load_native_vision_lib(lib_path: Optional[str] = None) -> Optional[ctypes.CD
                 fn = getattr(lib, name)
                 fn.argtypes = argtypes
                 fn.restype = restype
+            opt_fps = getattr(lib, "nv_cam_set_max_fps", None)
+            if opt_fps is not None:
+                opt_fps.argtypes = [ctypes.c_void_p, ctypes.c_double]
+                opt_fps.restype = None
             loaded = lib
             logger.Log(f"Loaded native C vision pipeline library: {path}")
             break
@@ -333,6 +337,15 @@ class NativeVisionWorker:
         if self._lib.nv_cam_get_ctrl(self._worker, int(ctrl_id), self._ctrl_ref) == 0:
             return int(self._ctrl_c.value)
         return None
+
+    def set_max_fps(self, max_fps: float) -> bool:
+        if not self._worker or not self._lib:
+            return False
+        fn = getattr(self._lib, "nv_cam_set_max_fps", None)
+        if fn is None:
+            return False
+        fn(self._worker, float(max_fps))
+        return True
 
     def set_want_jpeg(self, want: bool) -> None:
         want_b = bool(want)

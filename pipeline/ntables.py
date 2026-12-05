@@ -1,5 +1,7 @@
 from typing import List
 import ntcore
+import socket
+import struct
 from time import monotonic_ns
 from typing import Optional, Tuple
 
@@ -9,8 +11,69 @@ _nt_instance = None
 _initialized = False
 _server_address = "10.8.46.2"
 _time_sync: Optional[TimeSync] = None
+_udp_port = 5809
+_udp_sock: Optional[socket.socket] = None
+
+# Big-endian UDP AprilTag packet on port 5809 (shared with TimeSync 0x8461):
+# Header (28 B): magic=0x8462 (u16), camera_id (u8), tag_count (u8), seq (u32),
+#                capture_time_s (f64), capture_age_s (f64), sync_rtt_ms (f32)
+# Body (24 B/tag): tag_id (f64), tx_deg (f64), distance_in (f64)
+_VISION_UDP_MAGIC = 0x8462
+_VISION_UDP_HDR = struct.Struct(">HBBIddf")
+_VISION_UDP_TAG = struct.Struct(">ddd")
+_VISION_UDP_MAX_TAGS = 48
 
 _PUB_OPTIONS = ntcore.PubSubOptions(periodic=0.01, sendAll=True)
+
+def _get_udp_socket() -> Optional[socket.socket]:
+    global _udp_sock
+    if _udp_sock is None:
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setblocking(False)
+            _udp_sock = sock
+        except OSError:
+            return None
+    return _udp_sock
+
+def pack_apriltag_udp(
+    camera_id: int,
+    seq: int,
+    capture_time_s: float,
+    capture_age_s: float,
+    sync_rtt_ms: float,
+    triples: List[Tuple[float, float, float]],
+) -> bytes:
+    n = min(len(triples), _VISION_UDP_MAX_TAGS)
+    buf = bytearray(_VISION_UDP_HDR.size + n * _VISION_UDP_TAG.size)
+    _VISION_UDP_HDR.pack_into(
+        buf, 0, _VISION_UDP_MAGIC, camera_id & 0xFF, n, seq & 0xFFFFFFFF,
+        capture_time_s, capture_age_s, sync_rtt_ms,
+    )
+    off = _VISION_UDP_HDR.size
+    for i in range(n):
+        tag_id, tx_deg, dist_in = triples[i]
+        _VISION_UDP_TAG.pack_into(buf, off, tag_id, tx_deg, dist_in)
+        off += _VISION_UDP_TAG.size
+    return bytes(buf)
+
+def send_apriltag_udp(
+    camera_id: int,
+    seq: int,
+    capture_time_s: float,
+    capture_age_s: float,
+    sync_rtt_ms: float,
+    triples: List[Tuple[float, float, float]],
+) -> bool:
+    sock = _get_udp_socket()
+    if sock is None:
+        return False
+    pkt = pack_apriltag_udp(camera_id, seq, capture_time_s, capture_age_s, sync_rtt_ms, triples)
+    try:
+        sock.sendto(pkt, (_server_address, _udp_port))
+        return True
+    except OSError:
+        return False
 
 def set_server(server: str):
     global _server_address
@@ -75,6 +138,7 @@ class CameraHealthNTables:
 class AprilTagNTables:
     def __init__(self, camera_id: int):
         self.camera_id = camera_id
+        self._udp_seq = 0
         inst = get_nt_instance()
         self.table = inst.getTable(f"AprilTagsCam{camera_id}")
         self._health = CameraHealthNTables(self.table)
@@ -91,20 +155,32 @@ class AprilTagNTables:
         self._health.publish_health(report)
 
     def execute(self, detections, latency, capture_ns):
-        self.latency_pub.set(latency)
-        self.sync_rtt_pub.set(get_time_sync().rtt_ms())
+        rtt_ms = get_time_sync().rtt_ms()
+        capture_time_s, capture_age_s = capture_stamp(capture_ns)
 
         angles: List[float] = []
         distances: List[float] = []
         tags: List[float] = []
-        result: List[float] = list(capture_stamp(capture_ns))
+        triples: List[Tuple[float, float, float]] = []
+        result: List[float] = [capture_time_s, capture_age_s]
 
         for detection in detections:
-            angles.append(detection.getTheta())
-            distances.append(detection.getR())
-            tags.append(float(detection.getTag()))
-            result += [float(detection.getTag()), detection.getTheta(), detection.getR()]
+            th = detection.getTheta()
+            dist = detection.getR()
+            tid = float(detection.getTag())
+            angles.append(th)
+            distances.append(dist)
+            tags.append(tid)
+            triples.append((tid, th, dist))
+            result += [tid, th, dist]
 
+        # Primary low-latency transport: UDP datagram to roboRIO port 5809 (same socket as TimeSync).
+        self._udp_seq = (self._udp_seq + 1) & 0xFFFFFFFF
+        send_apriltag_udp(self.camera_id, self._udp_seq, capture_time_s, capture_age_s, rtt_ms, triples)
+
+        # Backup + telemetry transport: NetworkTables 4.
+        self.latency_pub.set(latency)
+        self.sync_rtt_pub.set(rtt_ms)
         self.angles_pub.set(angles)
         self.distances_pub.set(distances)
         self.tags_pub.set(tags)

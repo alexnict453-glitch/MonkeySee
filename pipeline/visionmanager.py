@@ -15,6 +15,7 @@ import struct
 from datetime import datetime
 import threading
 from threading import Event, Thread, Lock
+from util.config import Config
 from util.logger import Logger
 
 try:
@@ -216,12 +217,16 @@ class CameraPipeline:
         self._process_frame = None
         self._replay_jpegs = camera_config.get("_replay_jpegs")
         self._native_worker = None
+        # Sync (async_vpu=0) keeps MPP out_memcpy warm in A76 L2 (-33% CPU, -4.6 C, -1..2 ms on live 120 FPS);
+        # opt-in via napa_async_vpu=True for unpaced/2 MP throughput-bound workloads.
         self._native_async_vpu = bool(camera_config.get("napa_async_vpu", False))
         self._native_cal_gen = -1
         self._native_pose_sig = None
         self._native_valid_sig = None
+        self._native_max_fps_applied = None
         self._native_pose_enabled = False
         self._native_reopen_at = 0.0
+        self._next_py_grab_m = 0.0
         self._pipeline_core_affinity: Optional[Set[int]] = None
 
         prev_cpus = None
@@ -233,6 +238,7 @@ class CameraPipeline:
                 prev_cpus = None
         try:
             settings_category = f"Camera{self.camera_id}"
+            self._max_fps_cfg = Config(settings_category, "max_fps", 2, "70.0")
             if platform.system() == "Windows" or platform.system() == "Darwin":
                 self.cam = CameraReader(self.device_id if self.camera_id == 0 else self.camera_id - 1, use_high_res, settings_category)
             else:
@@ -295,7 +301,7 @@ class CameraPipeline:
             self._native_cal_gen = cal_gen
 
         params = localization.apriltag_solution.CAM_PARAMS.get(self.camera_id)
-        if params is not None:
+        if params is not None and (self._native_pose_sig is None or (self.frame_count & 31) == 0):
             sig = (
                 params["CAM_MOUNT_H_deg"].valueFloat(),
                 params["CAM_MOUNT_V_deg"].valueFloat(),
@@ -310,6 +316,12 @@ class CameraPipeline:
         if vids is not self._native_valid_sig:
             worker.set_valid_ids(vids)
             self._native_valid_sig = vids
+
+        if self._native_max_fps_applied is None or (self.frame_count & 31) == 0:
+            cap_fps = 0.0 if self._replay_jpegs else max(0.0, float(self._max_fps_cfg.valueFloat()))
+            if cap_fps != self._native_max_fps_applied:
+                worker.set_max_fps(cap_fps)
+                self._native_max_fps_applied = cap_fps
 
     def _open_native_worker(self) -> bool:
         if self._native_worker is not None:
@@ -346,6 +358,7 @@ class CameraPipeline:
         self._native_cal_gen = -1
         self._native_pose_sig = None
         self._native_valid_sig = None
+        self._native_max_fps_applied = None
         self._sync_native_state(worker)
         if not worker.start():
             worker.close()
@@ -532,6 +545,15 @@ class CameraPipeline:
                 return
             if not self._apriltag_initialized:
                 self._ensure_apriltag_ready()
+            cap_fps = 0.0 if self._replay_jpegs else max(0.0, float(self._max_fps_cfg.valueFloat()))
+            if cap_fps > 0.0:
+                period = 1.0 / cap_fps
+                now_m = time.monotonic()
+                if self._next_py_grab_m > now_m:
+                    time.sleep(self._next_py_grab_m - now_m)
+                    now_m = time.monotonic()
+                next_t = self._next_py_grab_m + period
+                self._next_py_grab_m = next_t if next_t > now_m else (now_m + period)
             want_jpeg = self._writer is not None or self._recording_pending
             if self._cam_accepts_want_jpeg:
                 frame, capture_ns = self.cam.get_frame(defer_auto_gain=True, want_jpeg=want_jpeg)
@@ -746,14 +768,16 @@ class CameraPipeline:
 
         if cam_open and not self.focus_mode and last_at > 0.0 and self.frame_count >= 30:
             fps = float(self.get_fps())
-            if 0.0 < fps < 60.0:
+            cap_fps = 0.0 if self._replay_jpegs else max(0.0, float(self._max_fps_cfg.valueFloat()))
+            low_fps_thresh = min(60.0, 0.85 * cap_fps) if cap_fps > 0.0 else 60.0
+            if 0.0 < fps < low_fps_thresh:
                 issues.append({
                     "code": "LOW_FPS",
                     "severity": "WARNING",
                     "metric": "fps",
                     "value": round(fps, 2),
-                    "threshold": 60.0,
-                    "message": f"Low stream rate ({fps:.1f} FPS < 60 FPS)",
+                    "threshold": round(low_fps_thresh, 1),
+                    "message": f"Low stream rate ({fps:.1f} FPS < {low_fps_thresh:.0f} FPS)",
                     "recommendation": "Check exposure time, USB controller bandwidth, and CPU governors.",
                 })
 

@@ -741,10 +741,15 @@ fail:
     return -1;
 }
 
+/* Grab latest V4L2 MJPG frame directly into MPP WC packet buffer, skipping
+ * intermediate frames in-place (DQBUF+QBUF, ~5 us) when min_period_ns > 0 so
+ * the 2-slot V4L2 ring never stalls or ages frames. */
 static int v4l2_grab_into_mpp(
     NvV4L2Cam *v,
     NvMppDec *mpp,
     int timeout_ms,
+    int64_t min_period_ns,
+    int64_t *io_next_due_cap_ns,
     size_t *out_len,
     int64_t *out_cap_ns,
     int *out_dropped,
@@ -755,69 +760,91 @@ static int v4l2_grab_into_mpp(
     *out_dropped = 0;
     int64_t deadline_ns = (timeout_ms > 0) ? (monotonic_now_ns() + (int64_t)timeout_ms * 1000000LL) : 0;
     struct v4l2_buffer vb;
+    int dropped = 0;
+    int64_t ts_ns = 0;
 
     for (;;) {
-        int wait_ms = timeout_ms;
-        if (timeout_ms > 0) {
-            int64_t rem_ns = deadline_ns - monotonic_now_ns();
-            if (rem_ns <= 0)
-                return -2;
-            wait_ms = (int)((rem_ns + 999999LL) / 1000000LL);
+        for (;;) {
+            int wait_ms = timeout_ms;
+            if (timeout_ms > 0) {
+                int64_t rem_ns = deadline_ns - monotonic_now_ns();
+                if (rem_ns <= 0)
+                    return -2;
+                wait_ms = (int)((rem_ns + 999999LL) / 1000000LL);
+            }
+
+            struct pollfd pfd = { .fd = v->fd, .events = POLLIN, .revents = 0 };
+            int pr = poll(&pfd, 1, wait_ms);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                return -3;
+            }
+            if (pr == 0) return -2;
+            if (pfd.revents & (POLLERR | POLLNVAL | POLLHUP)) return -3;
+
+            memset(&vb, 0, sizeof(vb));
+            vb.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            vb.memory = V4L2_MEMORY_MMAP;
+            if (xioctl(v->fd, VIDIOC_DQBUF, &vb) < 0) {
+                if (errno == EAGAIN) continue;
+                return -4;
+            }
+            break;
         }
 
-        struct pollfd pfd = { .fd = v->fd, .events = POLLIN, .revents = 0 };
-        int pr = poll(&pfd, 1, wait_ms);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            return -3;
+        for (unsigned int d = 0; d < v->n_bufs; ++d) {
+            struct v4l2_buffer vb_next;
+            memset(&vb_next, 0, sizeof(vb_next));
+            vb_next.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            vb_next.memory = V4L2_MEMORY_MMAP;
+            if (xioctl(v->fd, VIDIOC_DQBUF, &vb_next) == 0) {
+                if (vb_next.index < v->n_bufs && vb_next.bytesused >= 4 && !(vb_next.flags & V4L2_BUF_FLAG_ERROR)) {
+                    xioctl(v->fd, VIDIOC_QBUF, &vb);
+                    vb = vb_next;
+                    dropped++;
+                } else {
+                    xioctl(v->fd, VIDIOC_QBUF, &vb_next);
+                }
+            } else {
+                break;
+            }
         }
-        if (pr == 0) return -2;
-        if (pfd.revents & (POLLERR | POLLNVAL | POLLHUP)) return -3;
 
-        memset(&vb, 0, sizeof(vb));
-        vb.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        vb.memory = V4L2_MEMORY_MMAP;
-        if (xioctl(v->fd, VIDIOC_DQBUF, &vb) < 0) {
-            if (errno == EAGAIN) continue;
-            return -4;
+        if (vb.index >= v->n_bufs || vb.bytesused < 4 || (vb.flags & V4L2_BUF_FLAG_ERROR) ||
+            (size_t)vb.bytesused > v->bufs[vb.index].length) {
+            xioctl(v->fd, VIDIOC_QBUF, &vb);
+            return -5;
+        }
+
+        int64_t now_ns = monotonic_now_ns();
+        ts_ns = now_ns;
+        if ((vb.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) == V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC) {
+            int64_t cap_ns = (int64_t)vb.timestamp.tv_sec * 1000000000LL +
+                             (int64_t)vb.timestamp.tv_usec * 1000LL;
+            if (cap_ns > 0 && now_ns >= cap_ns && (now_ns - cap_ns) < NV_MAX_FRAME_AGE_NS)
+                ts_ns = cap_ns;
+        }
+
+        /* Fractional accumulator: hits arbitrary max_fps (e.g. 70 FPS on 120 FPS cam) with zero staleness. */
+        if (min_period_ns > 0 && io_next_due_cap_ns && *io_next_due_cap_ns > 0 &&
+            ts_ns < (*io_next_due_cap_ns - 1500000LL)) {
+            if (xioctl(v->fd, VIDIOC_QBUF, &vb) < 0)
+                return -8;
+            continue;
         }
         break;
     }
 
-    int dropped = 0;
-    for (unsigned int d = 0; d < v->n_bufs; ++d) {
-        struct v4l2_buffer vb_next;
-        memset(&vb_next, 0, sizeof(vb_next));
-        vb_next.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        vb_next.memory = V4L2_MEMORY_MMAP;
-        if (xioctl(v->fd, VIDIOC_DQBUF, &vb_next) == 0) {
-            if (vb_next.index < v->n_bufs && vb_next.bytesused >= 4 && !(vb_next.flags & V4L2_BUF_FLAG_ERROR)) {
-                xioctl(v->fd, VIDIOC_QBUF, &vb);
-                vb = vb_next;
-                dropped++;
-            } else {
-                xioctl(v->fd, VIDIOC_QBUF, &vb_next);
-            }
+    if (io_next_due_cap_ns) {
+        if (min_period_ns <= 0) {
+            *io_next_due_cap_ns = 0;
+        } else if (*io_next_due_cap_ns <= 0 || ts_ns - *io_next_due_cap_ns > min_period_ns) {
+            *io_next_due_cap_ns = ts_ns + min_period_ns;
         } else {
-            break;
+            *io_next_due_cap_ns += min_period_ns;
         }
     }
     *out_dropped = dropped;
-
-    if (vb.index >= v->n_bufs || vb.bytesused < 4 || (vb.flags & V4L2_BUF_FLAG_ERROR) ||
-        (size_t)vb.bytesused > v->bufs[vb.index].length) {
-        xioctl(v->fd, VIDIOC_QBUF, &vb);
-        return -5;
-    }
-
-    int64_t now_ns = monotonic_now_ns();
-    int64_t ts_ns = now_ns;
-    if ((vb.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) == V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC) {
-        int64_t cap_ns = (int64_t)vb.timestamp.tv_sec * 1000000000LL +
-                         (int64_t)vb.timestamp.tv_usec * 1000LL;
-        if (cap_ns > 0 && now_ns >= cap_ns && (now_ns - cap_ns) < NV_MAX_FRAME_AGE_NS)
-            ts_ns = cap_ns;
-    }
     *out_cap_ns = ts_ns;
 
     size_t jlen = (size_t)vb.bytesused;
@@ -860,6 +887,8 @@ struct NvCamWorker {
     uint32_t big_cpu_mask;
     uint32_t little_cpu_mask;
     int nice_level;
+    volatile int64_t min_frame_period_ns;
+    int64_t last_kept_cap_ns;
 
     NvPoseConfig pose_cfg;
     uint64_t lens_dirty_gen;
@@ -1054,7 +1083,10 @@ static int grab_and_decode_next(
         *out_read_ns = t_d1;
     } else {
         size_t opt_len = 0;
-        int pkt_len = v4l2_grab_into_mpp(&w->v4l2, w->mpp, 500, &opt_len, &cap_ns, &dropped, jpg_dst, jpg_cap);
+        int pkt_len = v4l2_grab_into_mpp(
+            &w->v4l2, w->mpp, 500, w->min_frame_period_ns, &w->last_kept_cap_ns,
+            &opt_len, &cap_ns, &dropped, jpg_dst, jpg_cap
+        );
         if (pkt_len <= 0)
             return pkt_len;
         w->jpeg_lens[slot] = (int)opt_len;
@@ -1088,7 +1120,7 @@ static void *worker_vpu_producer(void *arg) {
         if (rc != 0) {
             if (!w->running)
                 break;
-            if (rc == -2) /* poll timeout */
+            if (rc == -2 || rc == -5) /* poll timeout or single bad frame */
                 continue;
             pthread_mutex_lock(&w->res_mu);
             w->has_error = 1;
@@ -1167,7 +1199,7 @@ static void *worker_consumer_loop(void *arg) {
             if (rc != 0) {
                 if (!w->running)
                     break;
-                if (rc == -2)
+                if (rc == -2 || rc == -5)
                     continue;
                 pthread_mutex_lock(&w->res_mu);
                 w->has_error = 1;
@@ -1408,6 +1440,11 @@ int nv_cam_set_want_jpeg(NvCamWorker *w, int want_jpeg) {
     }
     pthread_mutex_unlock(&w->ctrl_mu);
     return 0;
+}
+
+void nv_cam_set_max_fps(NvCamWorker *w, double max_fps) {
+    if (!w) return;
+    w->min_frame_period_ns = (max_fps > 0.0) ? (int64_t)(1000000000.0 / max_fps) : 0;
 }
 
 void nv_cam_update_lens(
