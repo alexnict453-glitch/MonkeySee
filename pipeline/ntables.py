@@ -1,7 +1,9 @@
 from typing import List
+import errno
 import ntcore
 import socket
 import struct
+import threading
 from time import monotonic_ns
 from typing import Optional, Tuple
 
@@ -13,6 +15,8 @@ _server_address = "10.8.46.2"
 _time_sync: Optional[TimeSync] = None
 _udp_port = 5809
 _udp_sock: Optional[socket.socket] = None
+_udp_lock = threading.Lock()
+_UDP_RECREATE_ERRNOS = frozenset({errno.EBADF, errno.ENOTSOCK, errno.EPIPE, errno.ENETRESET})
 
 # Big-endian UDP AprilTag packet on port 5809 (shared with TimeSync 0x8461):
 # Header (28 B): magic=0x8462 (u16), camera_id (u8), tag_count (u8), seq (u32),
@@ -27,14 +31,28 @@ _PUB_OPTIONS = ntcore.PubSubOptions(periodic=0.01, sendAll=True)
 
 def _get_udp_socket() -> Optional[socket.socket]:
     global _udp_sock
-    if _udp_sock is None:
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.setblocking(False)
-            _udp_sock = sock
-        except OSError:
-            return None
-    return _udp_sock
+    sock = _udp_sock
+    if sock is not None:
+        return sock
+    with _udp_lock:
+        if _udp_sock is None:
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                s.setblocking(False)
+                _udp_sock = s
+            except OSError:
+                return None
+        return _udp_sock
+
+def _reset_udp_socket(failed_sock: Optional[socket.socket]) -> None:
+    global _udp_sock
+    with _udp_lock:
+        if _udp_sock is failed_sock and failed_sock is not None:
+            try:
+                failed_sock.close()
+            except OSError:
+                pass
+            _udp_sock = None
 
 def pack_apriltag_udp(
     camera_id: int,
@@ -72,12 +90,18 @@ def send_apriltag_udp(
     try:
         sock.sendto(pkt, (_server_address, _udp_port))
         return True
-    except OSError:
+    except OSError as exc:
+        if exc.errno in _UDP_RECREATE_ERRNOS:
+            _reset_udp_socket(sock)
         return False
 
 def set_server(server: str):
     global _server_address
     _server_address = server
+    if _time_sync is not None:
+        _time_sync.set_host(server)
+    if _nt_instance is not None and _initialized:
+        _nt_instance.setServer(server)
 
 def reset_instance():
     global _nt_instance, _initialized
