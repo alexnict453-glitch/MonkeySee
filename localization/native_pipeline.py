@@ -12,7 +12,7 @@ logger = Logger("NativePipeline")
 
 DEFAULT_NATIVE_VISION_LIB = "/usr/local/lib/libnative_vision.so"
 _FALLBACK_NATIVE_VISION_LIB = "/home/orangepi/MonkeySee/camera/libnative_vision.so"
-DEFAULT_NAPA_LIB = "/usr/local/lib/libnapa_v061_a76_neon2_pgo.so"
+DEFAULT_NAPA_LIB = "/usr/local/lib/libnapa_v110_a76.so"
 
 NV_MAX_TAGS = 64
 NV_VALID_WORDS = 10
@@ -59,6 +59,7 @@ class NvPipelineConfig(ctypes.Structure):
         ("big_cpu_mask", ctypes.c_uint32),
         ("little_cpu_mask", ctypes.c_uint32),
         ("nice_level", ctypes.c_int),
+        ("fit_tag_edges", ctypes.c_int),
     ]
 
 
@@ -270,6 +271,7 @@ class NativeVisionWorker:
             big_cpu_mask=_cpu_set_to_mask(big_cpus),
             little_cpu_mask=_cpu_set_to_mask(little_cpus),
             nice_level=int(nice_level),
+            fit_tag_edges=1 if ncfg.get("fit_tag_edges", True) else 0,
         )
         napa_bytes = napa_lib_path.encode("utf-8") if napa_lib_path else None
 

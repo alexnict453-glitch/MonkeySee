@@ -45,7 +45,9 @@
 #define NV_MAX_TAGS 64
 #define NV_VALID_WORDS 10 /* covers tag36h11 IDs 0..639 */
 #define NV_MAX_FRAME_AGE_NS 1000000000LL
-#define NV_DEFAULT_NAPA_LIB "/usr/local/lib/libnapa_v061_a76_neon2_pgo.so"
+#define NV_DEFAULT_NAPA_LIB "/usr/local/lib/libnapa_v110_a76.so"
+#define NV_FALLBACK_NAPA_LIB "/usr/local/lib/libnapa_v061_a76_neon2_pgo.so"
+#define NV_NAPA_OPTION_FIT_TAG_EDGES 8u
 
 /* ---- Exact NAPA C ABI ---- */
 
@@ -75,6 +77,9 @@ typedef int (*nv_napa_detect_fn)(
 typedef int (*nv_napa_detect_sh_fn)(
     void *, const uint8_t *, int, int, int, const NvNapaParams *, NvNapaDetection *, int, int
 );
+typedef int (*nv_napa_detect_opt_fn)(
+    void *, const uint8_t *, int, int, int, const NvNapaParams *, NvNapaDetection *, int, int, int, unsigned
+);
 typedef int (*nv_napa_set_mask_fn)(void *, uint64_t);
 
 typedef struct {
@@ -85,6 +90,7 @@ typedef struct {
     nv_napa_set_lens_fn set_lens;
     nv_napa_detect_fn detect;
     nv_napa_detect_sh_fn detect_sh;
+    nv_napa_detect_opt_fn detect_opt;
     nv_napa_set_mask_fn set_mask;
 } NvNapaApi;
 
@@ -123,6 +129,7 @@ typedef struct {
     uint32_t big_cpu_mask;    /* bitmask of A76 cores (0 = inherit) */
     uint32_t little_cpu_mask; /* bitmask of A55 cores (0 = inherit) */
     int nice_level;
+    int fit_tag_edges;        /* NAPA 1.1+ NAPA_OPTION_FIT_TAG_EDGES */
 } NvPipelineConfig;
 
 typedef struct {
@@ -235,15 +242,33 @@ static NvNapaApi g_napa_api;
 static char g_napa_path[512];
 
 static int load_napa_api(const char *lib_path, NvNapaApi *out) {
-    const char *path = (lib_path && lib_path[0]) ? lib_path : NV_DEFAULT_NAPA_LIB;
-    pthread_mutex_lock(&g_napa_mu);
-    if (g_napa_api.handle && strcmp(g_napa_path, path) == 0) {
-        *out = g_napa_api;
-        pthread_mutex_unlock(&g_napa_mu);
-        return 0;
+    const char *candidates[2];
+    int n_cand = 0;
+    if (lib_path && lib_path[0]) {
+        candidates[n_cand++] = lib_path;
+    } else {
+        candidates[n_cand++] = NV_DEFAULT_NAPA_LIB;
+        candidates[n_cand++] = NV_FALLBACK_NAPA_LIB;
     }
 
-    void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    pthread_mutex_lock(&g_napa_mu);
+    for (int i = 0; i < n_cand; ++i) {
+        if (g_napa_api.handle && strcmp(g_napa_path, candidates[i]) == 0) {
+            *out = g_napa_api;
+            pthread_mutex_unlock(&g_napa_mu);
+            return 0;
+        }
+    }
+
+    void *h = NULL;
+    const char *loaded_path = NULL;
+    for (int i = 0; i < n_cand; ++i) {
+        h = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
+        if (h) {
+            loaded_path = candidates[i];
+            break;
+        }
+    }
     if (!h) {
         pthread_mutex_unlock(&g_napa_mu);
         return -1;
@@ -258,6 +283,7 @@ static int load_napa_api(const char *lib_path, NvNapaApi *out) {
     api.set_lens = (nv_napa_set_lens_fn)dlsym(h, "napa_set_lens");
     api.detect = (nv_napa_detect_fn)dlsym(h, "napa_detect");
     api.detect_sh = (nv_napa_detect_sh_fn)dlsym(h, "napa_detect_shadows_configured");
+    api.detect_opt = (nv_napa_detect_opt_fn)dlsym(h, "napa_detect_options");
     api.set_mask = (nv_napa_set_mask_fn)dlsym(h, "napa_set_tag_id_mask");
 
     if (!api.create_family || !api.destroy || !api.set_threads || !api.detect) {
@@ -268,7 +294,7 @@ static int load_napa_api(const char *lib_path, NvNapaApi *out) {
 
     /* Cache primary library handle without closing prior one if a different path is requested later. */
     g_napa_api = api;
-    snprintf(g_napa_path, sizeof(g_napa_path), "%s", path);
+    snprintf(g_napa_path, sizeof(g_napa_path), "%s", loaded_path);
     *out = api;
     pthread_mutex_unlock(&g_napa_mu);
     return 0;
@@ -882,6 +908,7 @@ struct NvCamWorker {
     int recover_shadows;
     int shadow_min_tag_px;
     int apply_lens;
+    int fit_tag_edges;
 
     int async_vpu;
     uint32_t big_cpu_mask;
@@ -974,6 +1001,7 @@ static int run_napa_and_pose_slot(
     NvNapaParams params = w->napa_params;
     int rec_sh = w->recover_shadows;
     int sh_px = w->shadow_min_tag_px;
+    int fit_edges = w->fit_tag_edges;
     pthread_mutex_unlock(&w->ctrl_mu);
 
     const uint8_t *gray = w->ring[slot];
@@ -981,7 +1009,16 @@ static int run_napa_and_pose_slot(
 
     int64_t t_det0 = monotonic_now_ns();
     int n_det;
-    if (rec_sh && w->api.detect_sh) {
+    if (fit_edges && w->api.detect_opt) {
+        n_det = w->api.detect_opt(
+            w->det, gray, img_w, img_h, img_w, &params, dets, NV_MAX_TAGS,
+            rec_sh ? 1 : 0, sh_px, NV_NAPA_OPTION_FIT_TAG_EDGES
+        );
+        if (n_det < 0)
+            n_det = (rec_sh && w->api.detect_sh)
+                ? w->api.detect_sh(w->det, gray, img_w, img_h, img_w, &params, dets, NV_MAX_TAGS, sh_px)
+                : w->api.detect(w->det, gray, img_w, img_h, img_w, &params, dets, NV_MAX_TAGS);
+    } else if (rec_sh && w->api.detect_sh) {
         n_det = w->api.detect_sh(w->det, gray, img_w, img_h, img_w, &params, dets, NV_MAX_TAGS, sh_px);
         if (n_det < 0)
             n_det = w->api.detect(w->det, gray, img_w, img_h, img_w, &params, dets, NV_MAX_TAGS);
@@ -1279,6 +1316,7 @@ static NvCamWorker *worker_alloc_base(
     w->recover_shadows = cfg->recover_shadows ? 1 : 0;
     w->shadow_min_tag_px = cfg->shadow_min_tag_px;
     w->apply_lens = cfg->apply_lens ? 1 : 0;
+    w->fit_tag_edges = cfg->fit_tag_edges ? 1 : 0;
     w->async_vpu = cfg->async_vpu ? 1 : 0;
     w->big_cpu_mask = cfg->big_cpu_mask;
     w->little_cpu_mask = cfg->little_cpu_mask;

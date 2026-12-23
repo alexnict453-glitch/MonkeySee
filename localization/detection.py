@@ -29,10 +29,13 @@ corner_refine_win = pref_category.getIntConfig("corner_refine_win", 5)
 corner_refine_iters = pref_category.getIntConfig("corner_refine_iters", 30)
 corner_refine_eps = pref_category.getFloatConfig("corner_refine_eps", 0.01)
 
-DEFAULT_NAPA_LIB_PATH = "/usr/local/lib/libnapa_v061_a76_neon2_pgo.so"
-_FALLBACK_NAPA_LIB_PATH = "/home/orangepi/opi5plus_bench/napa_libs/libnapa_v061_a76_neon2_pgo.so"
+DEFAULT_NAPA_LIB_PATH = "/usr/local/lib/libnapa_v110_a76.so"
+_LEGACY_NAPA_LIB_PATH = "/usr/local/lib/libnapa_v061_a76_neon2_pgo.so"
+_FALLBACK_NAPA_LIB_PATH = "/home/orangepi/opi5plus_bench/napa_libs/libnapa_v110_a76.so"
+_LEGACY_FALLBACK_NAPA_LIB_PATH = "/home/orangepi/opi5plus_bench/napa_libs/libnapa_v061_a76_neon2_pgo.so"
 _NAPA_LENS_NONE = 0
 _NAPA_LENS_BROWN_CONRADY = 1
+_NAPA_OPTION_FIT_TAG_EDGES = 8
 # Reorder NAPA BL/BR/TR/TL corners to MonkeySee TR/TL/BL/BR corner order.
 _REORDER_FLAT = [4, 5, 6, 7, 0, 1, 2, 3]
 _DEFAULT_MAX_TAGS = 128
@@ -92,6 +95,7 @@ _NAPA_BINDINGS = (
     ("napa_set_lens", [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.c_int], ctypes.c_int, False),
     ("napa_detect", _DETECT_ARGTYPES, ctypes.c_int, True),
     ("napa_detect_shadows_configured", [*_DETECT_ARGTYPES, ctypes.c_int], ctypes.c_int, False),
+    ("napa_detect_options", [*_DETECT_ARGTYPES, ctypes.c_int, ctypes.c_int, ctypes.c_uint], ctypes.c_int, False),
 )
 
 
@@ -119,7 +123,14 @@ def _load_napa_c_library():
                 _napa_lib_loaded, _napa_lib_handle = True, None
             return None
 
-    candidates = [custom_path] if custom_path else [DEFAULT_NAPA_LIB_PATH, _FALLBACK_NAPA_LIB_PATH, "libnapa_v061_a76_neon2_pgo.so"]
+    candidates = [custom_path] if custom_path else [
+        DEFAULT_NAPA_LIB_PATH,
+        _LEGACY_NAPA_LIB_PATH,
+        _FALLBACK_NAPA_LIB_PATH,
+        _LEGACY_FALLBACK_NAPA_LIB_PATH,
+        "libnapa_v110_a76.so",
+        "libnapa_v061_a76_neon2_pgo.so",
+    ]
     loaded = None
     for path in candidates:
         if not path or (os.path.isabs(path) and not os.path.exists(path)):
@@ -205,6 +216,7 @@ def _resolve_napa_settings(section: Optional[str], default_min_tag_px: int = 0, 
         "recover_shadows": recover_shadows,
         "shadow_min_tag_px": _sanitize_shadow_min_tag_px(raw_shadow_px, max(1, min_tag_px)),
         "apply_lens": bool(_read_optional_config(section, ("napa_apply_lens",), 1, int)),
+        "fit_tag_edges": _read_optional_config(section, ("napa_fit_tag_edges", "fit_tag_edges"), True, _as_bool),
     }
 
 
@@ -225,6 +237,7 @@ class NativeNapaDetector:
         shadow_min_tag_px: int = 16,
         camera_id: Optional[int] = None,
         apply_lens: bool = True,
+        fit_tag_edges: bool = False,
         max_tags: int = _DEFAULT_MAX_TAGS,
     ):
         self._lib = lib
@@ -235,8 +248,10 @@ class NativeNapaDetector:
 
         self._has_lens = hasattr(lib, "napa_set_lens")
         self._has_shadows = hasattr(lib, "napa_detect_shadows_configured")
+        self._has_options = hasattr(lib, "napa_detect_options")
         self._camera_id = camera_id
         self._apply_lens = apply_lens
+        self._fit_tag_edges = bool(fit_tag_edges) and self._has_options
         self._lens_size: Optional[Tuple[int, int]] = None
         self._lens_k_ref = None
         self._lens_d_ref = None
@@ -328,7 +343,23 @@ class NativeNapaDetector:
             if len(cache) > 4:
                 cache.pop()
         self._sync_lens_locked(w, h)
-        if self._recover_shadows:
+        if self._fit_tag_edges:
+            cnt = self._lib.napa_detect_options(
+                self._det, ptr, w, h, stride, self._params_ref, self._out_buf, self._max_tags,
+                1 if self._recover_shadows else 0, self._shadow_min_tag_px, _NAPA_OPTION_FIT_TAG_EDGES
+            )
+            if cnt < 0:
+                logger.Warn(f"napa_detect_options returned {cnt}, retrying without fit_tag_edges")
+                cnt = (
+                    self._lib.napa_detect_shadows_configured(
+                        self._det, ptr, w, h, stride, self._params_ref, self._out_buf, self._max_tags, self._shadow_min_tag_px
+                    )
+                    if self._recover_shadows
+                    else self._lib.napa_detect(
+                        self._det, ptr, w, h, stride, self._params_ref, self._out_buf, self._max_tags
+                    )
+                )
+        elif self._recover_shadows:
             cnt = self._lib.napa_detect_shadows_configured(
                 self._det, ptr, w, h, stride, self._params_ref, self._out_buf, self._max_tags, self._shadow_min_tag_px
             )
@@ -498,6 +529,7 @@ def _build_native_napa(section: Optional[str], camera_id: Optional[int], cfg: di
             shadow_min_tag_px=cfg["shadow_min_tag_px"],
             camera_id=cam_id,
             apply_lens=cfg["apply_lens"],
+            fit_tag_edges=cfg["fit_tag_edges"],
         )
     except Exception as exc:
         logger.Warn(f"{section}: NativeNapaDetector init failed ({exc}), falling back")
@@ -518,13 +550,23 @@ def _build_python_napa(NapaDetector, cfg: dict):
             split_touching=bool(cfg["split_touching"]),
             recover_shadows=bool(cfg["recover_shadows"]),
             shadow_min_tag_px=shadow_px,
+            fit_tag_edges=bool(cfg["fit_tag_edges"]),
             threads=cfg["threads"],
         )
     except TypeError:
         try:
-            return NapaDetector(**base_args, split_touching=bool(cfg["split_touching"]), recover_shadows=bool(cfg["recover_shadows"]))
+            return NapaDetector(
+                **base_args,
+                split_touching=bool(cfg["split_touching"]),
+                recover_shadows=bool(cfg["recover_shadows"]),
+                shadow_min_tag_px=shadow_px,
+                threads=cfg["threads"],
+            )
         except TypeError:
-            return NapaDetector(**base_args)
+            try:
+                return NapaDetector(**base_args, split_touching=bool(cfg["split_touching"]), recover_shadows=bool(cfg["recover_shadows"]))
+            except TypeError:
+                return NapaDetector(**base_args)
 
 
 def _format_py_napa_tags(tags):
@@ -543,9 +585,10 @@ def MAKE_APRILTAG_DETECTOR(section: str, camera_id: Optional[int] = None) -> Opt
         native = _build_native_napa(section, cam_id, cfg)
         if native is not None:
             logger.Log(
-                f"{section}: Native NEON2/PGO NAPA detector, min_tag_px={napa_min_tag_px}, "
+                f"{section}: Native NAPA detector, min_tag_px={napa_min_tag_px}, "
                 f"threads={cfg['threads']}, shadows={int(cfg['recover_shadows'])}, "
-                f"shadow_min_tag_px={cfg['shadow_min_tag_px']}, camera_id={cam_id}"
+                f"shadow_min_tag_px={cfg['shadow_min_tag_px']}, fit_tag_edges={int(cfg['fit_tag_edges'])}, "
+                f"camera_id={cam_id}"
             )
             return native.detect_raw
         try:
